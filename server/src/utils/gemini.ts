@@ -4,7 +4,7 @@ import { GoogleGenerativeAI } from '@google/generative-ai'
 // Retry helpers
 // ---------------------------------------------------------------------------
 
-const TRANSIENT_STATUS_CODES = new Set([429, 500, 503])
+const TRANSIENT_STATUS_CODES = new Set([408, 429, 500, 502, 503, 504])
 
 function isTransientError(err: unknown): boolean {
 	if (err && typeof err === 'object' && 'status' in err) {
@@ -18,14 +18,14 @@ function sleep(ms: number): Promise<void> {
 }
 
 /**
- * Retries `fn` up to `maxAttempts` times on transient errors (429 / 500 / 503).
+ * Retries `fn` up to `maxAttempts` times on transient errors (408 / 429 / 5xx).
  * Wait time doubles after each failure and a random jitter (0–500 ms) is added
  * to avoid thundering-herd retries from multiple clients.
  */
 async function withRetry<T>(
 	fn: () => Promise<T>,
-	maxAttempts: number = 4,
-	baseDelayMs: number = 1000
+	maxAttempts: number = 2,
+	baseDelayMs: number = 500
 ): Promise<T> {
 	for (let attempt = 0; attempt < maxAttempts; attempt++) {
 		try {
@@ -37,8 +37,7 @@ async function withRetry<T>(
 			const delay = baseDelayMs * 2 ** attempt + Math.random() * 500
 			console.warn(
 				`[gemini] Transient error on attempt ${attempt + 1}/${maxAttempts}. ` +
-					`Retrying in ${Math.round(delay)}ms…`,
-				err
+					`Retrying in ${Math.round(delay)}ms…`
 			)
 			await sleep(delay)
 		}
@@ -130,22 +129,64 @@ function sanitizeCategory(raw: unknown): Category {
 	return { label: 'Other', color: 'slate' }
 }
 
+export class CategorizationUnavailableError extends Error {
+	constructor() {
+		super('AI categorization is temporarily unavailable. Please try again shortly.')
+		this.name = 'CategorizationUnavailableError'
+	}
+}
+
+const PRIMARY_MODEL = 'gemini-3.6-flash'
+const FALLBACK_MODEL = 'gemini-3.5-flash-lite'
+const REQUEST_TIMEOUT_MS = 8000
+
+function canSwitchModel(err: unknown): boolean {
+	if (isTransientError(err)) return true
+	if (err instanceof Error && /timeout|timed out|abort|fetch failed|network/i.test(err.message)) return true
+	return !!err && typeof err === 'object' && 'status' in err && err.status === 404
+}
+
+async function generateCategoryJson<T>(prompt: string, parse: (value: unknown) => T): Promise<T> {
+	const genAI = getClient()
+	const models = [PRIMARY_MODEL, FALLBACK_MODEL]
+	for (const modelName of models) {
+		try {
+			const model = genAI.getGenerativeModel({
+				model: modelName,
+				systemInstruction: SYSTEM_PROMPT,
+				generationConfig: { responseMimeType: 'application/json' }
+			}, { timeout: REQUEST_TIMEOUT_MS })
+			const result = await withRetry(() => model.generateContent(prompt))
+			const json = result.response.text().trim().replace(/^```json?\s*/i, '').replace(/\s*```$/i, '')
+			try {
+				return parse(JSON.parse(json) as unknown)
+			} catch {
+				console.warn(`[gemini] Invalid categorization response from ${modelName}`)
+			}
+		} catch (err) {
+			if (!canSwitchModel(err)) throw err
+			console.warn(`[gemini] Model ${modelName} unavailable; trying next model if configured`)
+		}
+	}
+	throw new CategorizationUnavailableError()
+}
+
+function isCategory(value: unknown): value is Category {
+	return !!value && typeof value === 'object' &&
+		'label' in value && typeof value.label === 'string' && VALID_LABELS.includes(value.label) &&
+		'color' in value && typeof value.color === 'string' &&
+		(VALID_COLORS as readonly string[]).includes(value.color)
+}
+
 /** Classify a single grocery item by name. */
 export async function classifyItem(name: string): Promise<Category> {
-	const genAI = getClient()
-	const model = genAI.getGenerativeModel({
-		model: 'gemini-3.6-flash',
-		systemInstruction: SYSTEM_PROMPT
-	})
-	const result = await withRetry(() =>
-		model.generateContent(
-			`Classify this grocery item. Respond with ONLY JSON {"label":"...","color":"..."}\n\nItem: "${name}"`
-		)
+	return generateCategoryJson(
+		`Classify this grocery item. Respond with ONLY JSON {"label":"...","color":"..."}\n\nItem: ${JSON.stringify(name)}`,
+		(raw) => {
+			if (!isCategory(raw)) throw new Error('Invalid category')
+			return sanitizeCategory(raw)
+		}
 	)
-	const text = result.response.text().trim()
-	// Strip any accidental markdown code fences
-	const json = text.replace(/^```json?\s*/i, '').replace(/\s*```$/i, '')
-	return sanitizeCategory(JSON.parse(json) as unknown)
 }
 
 /** Classify multiple grocery items in a single API call. */
@@ -153,33 +194,18 @@ export async function classifyItems(
 	items: Array<{ id: string; name: string }>
 ): Promise<Array<{ id: string } & Category>> {
 	if (items.length === 0) return []
-
-	const genAI = getClient()
-	const model = genAI.getGenerativeModel({
-		model: 'gemini-3.6-flash',
-		systemInstruction: SYSTEM_PROMPT
-	})
-
-	const list = items
-		.map((item) => `- id: "${item.id}", name: "${item.name}"`)
-		.join('\n')
-
-	const result = await withRetry(() =>
-		model.generateContent(
-			`Classify each grocery item below. Respond with ONLY a JSON array: [{"id":"...","label":"...","color":"..."}, ...]\n\nItems:\n${list}`
-		)
+	const expected = new Set(items.map((item) => item.id))
+	return generateCategoryJson(
+		`Classify each grocery item below. Respond with ONLY a JSON array: [{"id":"...","label":"...","color":"..."}, ...]\n\nItems:\n${JSON.stringify(items)}`,
+		(raw) => {
+			if (!Array.isArray(raw) || raw.length !== items.length) throw new Error('Incomplete categories')
+			const seen = new Set<string>()
+			return raw.map((entry: unknown) => {
+				if (!isCategory(entry) || !('id' in entry) || typeof entry.id !== 'string' ||
+					!expected.has(entry.id) || seen.has(entry.id)) throw new Error('Invalid item category')
+				seen.add(entry.id)
+				return { id: entry.id, ...sanitizeCategory(entry) }
+			})
+		}
 	)
-
-	const text = result.response.text().trim()
-	const json = text.replace(/^```json?\s*/i, '').replace(/\s*```$/i, '')
-	const parsed = JSON.parse(json) as unknown[]
-
-	return parsed.map((raw) => {
-		const obj = raw as Record<string, unknown>
-		const id =
-			typeof obj['id'] === 'string'
-				? obj['id']
-				: (items[parsed.indexOf(raw)]?.id ?? '')
-		return { id, ...sanitizeCategory(raw) }
-	})
 }

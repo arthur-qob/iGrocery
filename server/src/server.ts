@@ -1,6 +1,7 @@
 import 'dotenv/config'
 import './config/firebase.js'
 import express from 'express'
+import { CategorizationUnavailableError } from './utils/gemini.js'
 import cors from 'cors'
 import { authMiddleware } from './middleware/auth.js'
 import listsRouter from './routes/lists.js'
@@ -50,6 +51,10 @@ app.use(
 		res: express.Response,
 		_next: express.NextFunction
 	) => {
+		if (err instanceof CategorizationUnavailableError) {
+			res.status(503).json({ error: err.message })
+			return
+		}
 		console.error(err)
 		res.status(500).json({ error: 'Internal server error' })
 	}
